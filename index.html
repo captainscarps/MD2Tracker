@@ -136,6 +136,7 @@ body{
 .hero-pick-card:hover{border-color:var(--gold);transform:translateY(-2px);box-shadow:0 6px 18px rgba(201,168,76,0.15);}
 .hero-pick-card img{width:100%;aspect-ratio:3/4;object-fit:cover;object-position:top;display:block;}
 .hero-pick-card-placeholder{width:100%;aspect-ratio:3/4;background:linear-gradient(135deg,#241c0e,#12100a);display:flex;align-items:center;justify-content:center;font-family:'Cinzel Decorative',serif;color:var(--gold-dark);font-size:13px;letter-spacing:1px;text-align:center;padding:6px;}
+.hero-pick-card-taken{opacity:0.35;pointer-events:none;}
 .hero-pick-card-custom{border-style:dashed;border-color:var(--gold-dark);}
 .hero-pick-card-custom:hover{border-style:dashed;border-color:var(--gold);background:rgba(201,168,76,0.06);}
 .hero-pick-card-placeholder-custom{background:linear-gradient(135deg,#1a1408,#0c0a06);color:var(--gold);font-size:15px;letter-spacing:2px;}
@@ -720,7 +721,7 @@ body{
       <div style="font-family:'Cinzel',serif;font-size:12px;color:var(--parchment);opacity:0.7;">Carregando heróis...</div>
     </div>
     <div class="hero-picker-grid" id="hero-picker-grid"></div>
-    <button class="btn-no" onclick="closeOverlay('overlay-hero-picker')">Fechar</button>
+    <button class="btn-no" onclick="cancelHeroPicker()">Voltar</button>
     <input type="file" id="hero-custom-file-input" accept="image/*" style="display:none;" onchange="handleCustomHeroFile(event)">
   </div></div>
 </div>
@@ -902,7 +903,7 @@ const CLASSES=['Paladino','Mago','Xamã','Berserker','Necromante','Monge','Tinke
 // Reaproveita o mesmo catálogo de heróis (imagem + classe) usado no projeto
 // "Heroes Dashboard", vindo da tabela global_settings/personagens_items do Portal Massive.
 let heroesCatalog = [];
-let heroesCatalogLoaded = false;
+let heroesCatalogPromise = null; // carga em andamento ou concluída; volta a null se falhar
 let selectedHeroByRow = {}; // { rowIndex: {id,name,imageUrl,classe} }
 let currentHeroPickIdx = null;
 let currentHeroPickerClass = null;
@@ -936,26 +937,45 @@ function heroMatchesClass(heroClasse, trackerClassName){
   return a === b;
 }
 
-async function loadHeroesCatalog(){
-  if(heroesCatalogLoaded) return;
-  heroesCatalogLoaded = true;
-  try{
-    const res = await supaFetch('global_settings?select=value&key=eq.personagens_items');
-    if(res && res.data && res.data[0] && res.data[0].value){
-      heroesCatalog = JSON.parse(res.data[0].value) || [];
-    }
-  }catch(e){
-    console.warn('[MD2] falha ao carregar catálogo de heróis:', e.message);
-    heroesCatalog = [];
+function loadHeroesCatalog(){
+  if(!heroesCatalogPromise){
+    heroesCatalogPromise = (async()=>{
+      try{
+        const res = await supaFetch('global_settings?select=value&key=eq.personagens_items');
+        const value = res && res.data && res.data[0] && res.data[0].value;
+        if(!value) throw new Error('catálogo indisponível');
+        heroesCatalog = JSON.parse(value) || [];
+      }catch(e){
+        console.warn('[MD2] falha ao carregar catálogo de heróis:', e.message);
+        heroesCatalog = [];
+        heroesCatalogPromise = null; // permite tentar de novo
+      }
+    })();
   }
+  return heroesCatalogPromise;
 }
 
+// Escolher a classe já abre os heróis dela: o herói é obrigatório.
 function onClassChange(idx){
-  const btn=document.getElementById(`hero-pick-btn-${idx}`);
-  if(btn) btn.disabled=false;
+  clearHeroSelection(idx);
+  openHeroPicker(idx);
+}
+
+// Remove só o herói da linha, mantendo a classe
+function clearHeroSelection(idx){
   delete selectedHeroByRow[idx];
   const prev=document.getElementById(`hero-pick-preview-${idx}`);
   if(prev) prev.innerHTML='';
+  const btn=document.getElementById(`hero-pick-btn-${idx}`);
+  if(btn) btn.disabled=true;
+}
+
+// Sair sem escolher desfaz também a classe, para a linha nunca ficar com classe e sem herói
+function cancelHeroPicker(){
+  const idx=currentHeroPickIdx;
+  currentHeroPickIdx=null;
+  closeOverlay('overlay-hero-picker');
+  if(idx!=null && !selectedHeroByRow[idx]) clearHeroForRow(idx);
 }
 
 async function openHeroPicker(idx){
@@ -969,6 +989,7 @@ async function openHeroPicker(idx){
   document.getElementById('hero-picker-loading').style.display='flex';
   openOverlay('overlay-hero-picker');
   await loadHeroesCatalog();
+  if(currentHeroPickIdx!==idx || currentHeroPickerClass!==cls) return; // fechou ou trocou durante a carga
   document.getElementById('hero-picker-loading').style.display='none';
   renderHeroPickerGrid(cls);
 }
@@ -976,12 +997,6 @@ async function openHeroPicker(idx){
 function renderHeroPickerGrid(cls){
   const grid=document.getElementById('hero-picker-grid');
   grid.innerHTML='';
-
-  const none=document.createElement('div');
-  none.className='hero-pick-card';
-  none.innerHTML=`<div class="hero-pick-card-placeholder">${classInitials(cls)}</div><div class="hero-pick-card-name">Sem herói específico</div>`;
-  none.onclick=()=>chooseHeroForRow(null);
-  grid.appendChild(none);
 
   const custom=document.createElement('div');
   custom.className='hero-pick-card hero-pick-card-custom';
@@ -995,21 +1010,43 @@ function renderHeroPickerGrid(cls){
   if(!filtered.length){
     const msg=document.createElement('div');
     msg.style.cssText='grid-column:1/-1;text-align:center;padding:16px 6px;color:var(--parchment);opacity:0.7;font-family:\'Cinzel\',serif;font-size:11px;';
-    msg.textContent='Nenhum herói cadastrado para esta classe no Portal Massive.';
+    msg.textContent=heroesCatalogPromise
+      ? 'Nenhum herói cadastrado para esta classe no Portal Massive.'
+      : 'Não foi possível carregar os heróis. Verifique a conexão e tente de novo.';
     grid.appendChild(msg);
+    if(!heroesCatalogPromise){
+      const retry=document.createElement('button');
+      retry.className='hero-pick-btn';
+      retry.style.gridColumn='1/-1';
+      retry.textContent='Tentar novamente';
+      retry.onclick=()=>openHeroPicker(currentHeroPickIdx);
+      grid.appendChild(retry);
+    }
+    // Só sem catálogo: herói genérico, para a partida não ficar bloqueada
+    const generic=document.createElement('div');
+    generic.className='hero-pick-card';
+    generic.innerHTML=`<div class="hero-pick-card-placeholder">${classInitials(cls)}</div><div class="hero-pick-card-name">${cls} genérico</div>`;
+    generic.onclick=()=>chooseHeroForRow({ id:'generic-'+cls, name:cls, imageUrl:'', classe:cls, isGeneric:true });
+    grid.appendChild(generic);
     return;
   }
 
+  // O herói identifica o jogador na partida, então não pode se repetir
+  const taken=new Set(Object.entries(selectedHeroByRow)
+    .filter(([row])=>Number(row)!==currentHeroPickIdx)
+    .map(([,h])=>normalizeClassName(h.name)));
   filtered.forEach(h=>{
+    const isTaken=taken.has(normalizeClassName(h.name));
     const card=document.createElement('div');
-    card.className='hero-pick-card';
+    card.className='hero-pick-card'+(isTaken?' hero-pick-card-taken':'');
     card.innerHTML = (h.imageUrl
       ? `<img src="${h.imageUrl}" alt="${h.name}" loading="lazy">`
       : `<div class="hero-pick-card-placeholder">${classInitials(cls)}</div>`)
-      + `<div class="hero-pick-card-name">${h.name}</div>`;
-    card.onclick=()=>chooseHeroForRow(h);
+      + `<div class="hero-pick-card-name">${h.name}${isTaken?'<br>(já escolhido)':''}</div>`;
+    if(!isTaken) card.onclick=()=>chooseHeroForRow(h);
     grid.appendChild(card);
   });
+  grid.appendChild(custom); // heróis da classe primeiro, custom por último
 }
 
 function chooseHeroForRow(hero){
@@ -1022,13 +1059,6 @@ function chooseHeroForRow(hero){
     const altHero = heroesCatalog.find(h=>normalizeClassName(h.name)===normalizeClassName(altName));
     if(altHero) hero = { ...hero, altForm: { name: altHero.name, imageUrl: altHero.imageUrl } };
   }
-  if(!hero){
-    delete selectedHeroByRow[idx];
-    const prev=document.getElementById(`hero-pick-preview-${idx}`);
-    if(prev) prev.innerHTML='';
-    closeOverlay('overlay-hero-picker');
-    return;
-  }
   // Carta escolhida: antes de confirmar, mostra a carta ampliada para o jogador
   // conferir o coração (Vida) e a estrela azul (Mana) impressos nela.
   closeOverlay('overlay-hero-picker');
@@ -1037,6 +1067,8 @@ function chooseHeroForRow(hero){
 
 function applyHeroSelectionPreview(idx, hero){
   selectedHeroByRow[idx]=hero;
+  const btn=document.getElementById(`hero-pick-btn-${idx}`);
+  if(btn) btn.disabled=false;
   const prev=document.getElementById(`hero-pick-preview-${idx}`);
   if(prev){
     prev.innerHTML = `${hero.imageUrl?`<img src="${hero.imageUrl}" alt="${hero.name}">`:''}<span>${hero.name} (❤${hero.maxHp} 🔷${hero.maxMp})</span><button type="button" class="hero-pick-clear" onclick="clearHeroForRow(${idx})" title="Remover">×</button>`;
@@ -1117,7 +1149,8 @@ function renderHeroStatsConfirm(){
         </div>
       </div>
     </div>
-    <button class="btn-ok" style="width:100%;margin-top:16px;" onclick="confirmHeroStats()">Confirmar</button>`;
+    <button class="btn-ok" style="width:100%;margin-top:16px;" onclick="confirmHeroStats()">Confirmar</button>
+    <button class="btn-no" style="width:100%;margin-top:8px;" onclick="backToHeroPicker()">Escolher outro herói</button>`;
 }
 
 function adjustHeroStat(type,delta){
@@ -1140,10 +1173,19 @@ function confirmHeroStats(){
   closeOverlay('overlay-hero-stats');
 }
 
+function backToHeroPicker(){
+  if(!pendingHeroStat) return;
+  const { idx } = pendingHeroStat;
+  pendingHeroStat=null;
+  closeOverlay('overlay-hero-stats');
+  openHeroPicker(idx);
+}
+
+// Limpa a linha inteira (herói e classe)
 function clearHeroForRow(idx){
-  delete selectedHeroByRow[idx];
-  const prev=document.getElementById(`hero-pick-preview-${idx}`);
-  if(prev) prev.innerHTML='';
+  clearHeroSelection(idx);
+  const sel=document.getElementById(`pclass-${idx}`);
+  if(sel) sel.value='';
 }
 
 
@@ -1522,6 +1564,8 @@ function ingameClearAllExpansions(){
 
 function selectCount(n){
   selectedCount=n;
+  selectedHeroByRow={}; // as linhas são recriadas abaixo
+  loadHeroesCatalog(); // adianta a carga para a lista abrir na hora
   document.querySelectorAll('.count-btn').forEach((b,i)=>b.classList.toggle('selected',i+1===n));
   const inp=document.getElementById('player-inputs');
   inp.innerHTML='';
@@ -1530,12 +1574,11 @@ function selectCount(n){
     inp.innerHTML+=`
       <div class="player-input-row">
         <div class="player-input-num">${i}.</div>
-        <input class="player-name-input" id="pname-${i}" type="text" placeholder="Nome do Herói ${i}" maxlength="20" style="flex:1.2;">
         <select class="player-name-input" id="pclass-${i}" style="flex:1;padding:9px 6px;cursor:pointer;" onchange="onClassChange(${i})">
-          <option value="" disabled selected>Classe</option>
+          <option value="" disabled selected>Escolha a classe</option>
           ${opts}
         </select>
-        <button type="button" class="hero-pick-btn" id="hero-pick-btn-${i}" onclick="openHeroPicker(${i})" disabled>Herói</button>
+        <button type="button" class="hero-pick-btn" id="hero-pick-btn-${i}" onclick="openHeroPicker(${i})" disabled>Trocar herói</button>
       </div>
       <div class="hero-pick-preview" id="hero-pick-preview-${i}"></div>`;
   }
@@ -1549,29 +1592,26 @@ function selectCount(n){
 
 function startGame(){
   if(!selectedCount) return;
-  // Validate all fields filled
+  // Cada jogador precisa de classe e herói
   for(let i=1;i<=selectedCount;i++){
-    const name=document.getElementById(`pname-${i}`).value.trim();
-    const cls=document.getElementById(`pclass-${i}`).value;
-    if(!name||!cls){
-      const field=document.getElementById(`pname-${i}`);
-      field.style.borderColor='#cc3333';
-      const sel=document.getElementById(`pclass-${i}`);
-      sel.style.borderColor=cls?'var(--gold-dark)':'#cc3333';
-      setTimeout(()=>{field.style.borderColor='var(--gold-dark)';sel.style.borderColor='var(--gold-dark)';},2000);
-      alert(`Preencha o nome e a classe do Herói ${i}.`);
+    const sel=document.getElementById(`pclass-${i}`);
+    if(!sel.value || !selectedHeroByRow[i]){
+      sel.style.borderColor='#cc3333';
+      setTimeout(()=>{sel.style.borderColor='var(--gold-dark)';},2000);
+      alert(`Escolha a classe e o herói do jogador ${i}.`);
       return;
     }
   }
   players=[];
   for(let i=1;i<=selectedCount;i++){
-    const v=document.getElementById(`pname-${i}`).value.trim();
     const cls=document.getElementById(`pclass-${i}`).value;
-    const chosenHero = selectedHeroByRow[i] || null;
+    const chosenHero = selectedHeroByRow[i];
+    // Heróis custom/genéricos podem repetir nome: numera a partir do segundo
+    const repeated = players.filter(p=>p.heroData.name===chosenHero.name).length;
     const baseMaxHp = chosenHero?.maxHp || 5;
     const baseMaxMp = chosenHero?.maxMp || 3;
     players.push({
-      name:v,
+      name: repeated ? `${chosenHero.name} ${repeated+1}` : chosenHero.name,
       class:cls,
       level:1,
       xp:0,
@@ -1688,7 +1728,7 @@ function renderPlayersSidebar(){
       <div class="player-card${deadClass}" id="pcard-${i}">
         ${heroPortraitHtml}
         ${heroNameHtml}
-        <div class="player-name-lbl">${p.name}</div>
+        ${p.name!==(hd && hd.name) ? `<div class="player-name-lbl">${p.name}</div>` : ''}
         <div style="font-size:8px;color:var(--gold-dark);letter-spacing:1px;margin-bottom:3px;">${p.class}${gizmoLvlTxt}</div>
         <div class="player-level-row">
           <div class="player-level-label">NÍVEL</div>
